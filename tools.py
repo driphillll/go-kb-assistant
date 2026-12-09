@@ -1,9 +1,15 @@
 from rag_core import rag_search, build_index
 
+_INDEX_CACHE = None
+
 def get_go_doc(query: str, top_k: int = 3) -> str:
     """按语义检索 Go 知识库，返回最相关的原文片段（含来源）。"""
+    global _INDEX_CACHE
+    # 2026/12/9 workbuddy修改非致命但值得顺手改的4——build_index 每次重建开销大，缓存到模块级，首次调用构建一次即可
+    if _INDEX_CACHE is None:
+        _INDEX_CACHE = build_index()
     print(f"      [工具执行] get_go_doc(query={query!r}, top_k={top_k})")
-    return rag_search(query, top_k=top_k, index=build_index())
+    return rag_search(query, top_k=top_k, index=_INDEX_CACHE)
 
 
 def list_symbols() -> str:

@@ -10,7 +10,6 @@ from langgraph.graph import MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from openai import OpenAI
 
-from langgraph_tiny_demo_v3 import print_messages
 from tools import TOOLS_CALL_SCHEMA, TOOL_IMPL
 
 client = OpenAI(
@@ -30,6 +29,19 @@ SYSTEM_PROMPT = """你是一位资深的 Go 后端工程师，拥有一个 Go �
 # ===== 把 BaseMessage 列表转回你熟悉的 OpenAI dict 格式 =====
 # 真实项目里，这个返回值就是 client.chat.completions.create(messages=...) 的实参
 ROLE_MAP = {"system": "system", "human": "user", "ai": "assistant", "tool": "tool"}
+
+# 2026/12/9 workbuddy修改非致命但值得顺手改的6——原从 langgraph_tiny_demo_v3 教学 demo 导入 print_messages，正式脚本不该依赖 demo，改为本文件内联
+def print_messages(title: str, msgs: list) -> None:
+    print(f"\n--- {title}（共 {len(msgs)} 条）---")
+    for i, m in enumerate(msgs):
+        role = ROLE_MAP.get(m.type, m.type)
+        extra = ""
+        if getattr(m, "tool_calls", None):
+            extra = f"  tool_calls={m.tool_calls}"
+        if isinstance(m, ToolMessage):
+            extra = f"  tool_call_id={m.tool_call_id}"
+        print(f"  [{i}] {role:9s} | {m.content!r}{extra}")
+
 
 def to_openai_messages(messages: list):
     """把 state 里的 BaseMessage 列表转成 OpenAI SDK 能吃的 dict 列表。
@@ -60,13 +72,11 @@ def to_openai_messages(messages: list):
         out.append(d)
     return out
 
-CALL_N = 0
-
 ## 定义Node节点
 def plan(state: MessagesState) -> dict:
-    global CALL_N
-    CALL_N += 1
-    print(f"\n  [PLAN 第 {CALL_N} 次进入]")
+    # 2026/12/9 workbuddy修改非致命但值得顺手改的5——CALL_N 用模块级全局，多次 run_agent 会累加且并发不安全；改为按 state 里已有 AIMessage 条数推断本轮次数，无额外状态
+    plan_no = sum(1 for m in state["messages"] if isinstance(m, AIMessage)) + 1
+    print(f"\n  [PLAN 第 {plan_no} 次进入]")
 
     ## plan 主要是调用llm
     response = client.chat.completions.create(
@@ -78,9 +88,10 @@ def plan(state: MessagesState) -> dict:
     )
     msg = response.choices[0].message if response.choices else None
     if msg is None:
-       raise RuntimeError(
+        # 2026/12/9 workbuddy修改非致命但值得顺手改的1——finish_reason 在 choices[0] 上而非 response 顶层，从顶层取恒为 None，报错信息会误导排查
+        raise RuntimeError(
            f"模型调用失败：choices 为空，model={STEP5_MODEL}, "
-           f"finish_reason={getattr(response, 'finish_reason', None)}"
+           f"finish_reason={getattr(response.choices[0], 'finish_reason', None) if response.choices else None}"
        )
 
     # ---- 把模型的返回转成 LangChain 消息，存进 state ----
@@ -112,21 +123,29 @@ def plan(state: MessagesState) -> dict:
     return {"messages": [AIMessage(content=content, tool_calls=lc_calls)]}
 
 
+# 2026/12/9 workbuddy修改非致命但值得顺手改的4——build_graph 每次调用都重建节点/边，图结构其实是固定的，缓存 builder 复用（compile 仍每次生成新 app，互不干扰）
+_GRAPH_BUILDER = None
+
 def build_graph():
+    global _GRAPH_BUILDER
+    if _GRAPH_BUILDER is not None:
+        return _GRAPH_BUILDER
     build = StateGraph(MessagesState)
     build.add_node("plan", plan)
     build.add_node("tools", ToolNode(list(TOOL_IMPL.values())))
     build.add_edge(START, "plan")
     build.add_conditional_edges("plan", tools_condition, {"tools": "tools", END: END})
     build.add_edge("tools", "plan")
+    _GRAPH_BUILDER = build
     return build
 
-def run_agent(question: str, system_prompt: str = SYSTEM_PROMPT) -> str:
+# 2026/12/9 workbuddy修改非致命但值得顺手改的3——thread_id 每次 uuid4 随机导致 MemorySaver 的 checkpoint 无法复用、不能续聊；改为可选参数，传入则复用同一会话，不传仍按原行为随机
+def run_agent(question: str, system_prompt: str = SYSTEM_PROMPT, thread_id: str | None = None) -> str:
     app = build_graph().compile(
         checkpointer=MemorySaver(),
         interrupt_before=["tools"],
     )
-    config = {"configurable": {"thread_id": f"step5-{uuid.uuid4()}"}}
+    config = {"configurable": {"thread_id": thread_id or f"step5-{uuid.uuid4()}"}}
 
     initial = [
         SystemMessage(content=system_prompt),
@@ -142,17 +161,49 @@ def run_agent(question: str, system_prompt: str = SYSTEM_PROMPT) -> str:
     while app.get_state(config).next:
         next_nodes = app.get_state(config).next
         print(f"暂停点：{next_nodes}")
-        choice = input("确认执行工具？[y=执行 / n=拒绝 / q=退出，默认 y]: ").strip().lower() or "y"
+        # 2026/12/9 workbuddy修改非致命但值得顺手改的7——step4 的确认支持 e（编辑工具参数），step5 迁移时漏了；这里补上：暂停在 tools 前时读 state 的最后一条 AIMessage，按 id 覆盖其 tool_calls 的 args，再恢复执行（add_messages 按 id 替换不追加，已实测）
+        choice = input("确认执行工具？[y=执行 / n=拒绝 / e=编辑参数 / q=退出，默认 y]: ").strip().lower() or "y"
         if choice == "q":
+            # 2026/12/9 workbuddy修改非致命但值得顺手改的2——函数签名声明 -> str，q 分支裸 return 会返回 None，与类型不符；改为返回空串保持一致
             print("用户退出。")
-            return
+            return ""
         if choice == "n":
             print("用户拒绝执行工具。")
             return ""
+        if choice == "e":
+            cur = app.get_state(config)
+            msgs = list(cur.values.get("messages", []))
+            target = next((m for m in reversed(msgs)
+                           if isinstance(m, AIMessage) and m.tool_calls), None)
+            if target is None:
+                print("当前没有可编辑的工具调用。")
+                continue
+            print("当前待执行的工具调用：")
+            for i, tc in enumerate(target.tool_calls):
+                print(f"  [{i}] {tc['name']}({json.dumps(tc['args'], ensure_ascii=False)})")
+            sel = input(f"编辑第几个（0~{len(target.tool_calls) - 1}，默认 0）: ").strip() or "0"
+            try:
+                idx = int(sel)
+                tc = target.tool_calls[idx]
+            except (ValueError, IndexError):
+                print("序号无效，已取消编辑。")
+                continue
+            raw = input(f"输入新参数 JSON（原: {json.dumps(tc['args'], ensure_ascii=False)}）: ").strip()
+            try:
+                new_args = json.loads(raw) if raw else tc["args"]
+            except json.JSONDecodeError as ex:
+                print(f"参数不是合法 JSON，已取消编辑：{ex}")
+                continue
+            new_calls = [dict(t) for t in target.tool_calls]
+            new_calls[idx] = {**tc, "args": new_args}
+            app.update_state(config, {"messages": [
+                AIMessage(content=target.content, id=target.id, tool_calls=new_calls)
+            ]})
+            print("参数已更新，继续执行。")
         print("用户决定:", choice)
 
         print(f"\n=== 第{(plan_count := plan_count + 1)}次 invoke(None, config) ===")
-        app.invoke(None, config)
+        snap = app.invoke(None, config)
 
     print_messages("最终 messages", snap["messages"])
     return snap["messages"][-1].content
