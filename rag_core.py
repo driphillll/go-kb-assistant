@@ -138,14 +138,19 @@ def rag_search(question, top_k=3, index=None):
         scored.append((_cosine(qvec, vec), chunk))
     scored.sort(key=lambda x: x[0], reverse=True)
 
-    hits = scored[:top_k]
+    ## 原来的———— # 无条件取前 3，不管相似度多低
+    # hits = scored[:top_k]
+    hits = [(s, c) for s, c in scored[:top_k] if s >= 0.60]  # 低相似的丢弃
     print(f"      [RAG检索] top-{top_k} 命中：" +
           ", ".join(f"{c['source']}#{c['section']}({s:.3f})" for s, c in hits))
-    # 拼成一段"参考资料"，并附带来源，供模型引用
-    body = "\n\n".join(
-        f"---\n来源：{c['source']} → {c['section']}\n{c['text']}" for _, c in hits
-    )
-    return body
+    if not hits:
+        return "知识库中没有与该问题相关的内容。请不要编造，如实告知用户。"
+    else:
+        # 拼成一段"参考资料"，并附带来源，供模型引用
+        body = "\n\n".join(
+            f"---\n来源：{c['source']} → {c['section']}\n{c['text']}" for _, c in hits
+        )
+        return body
 
 
 if __name__ == "__main__":
