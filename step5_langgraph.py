@@ -22,7 +22,8 @@ SYSTEM_PROMPT = """你是一位 Go 后端工程师，有一个 Go 知识库可�
 1. 问题涉及知识库覆盖的主题（Go、并发、channel、context、调度等）时，先调用 get_go_doc 检索，基于返回片段作答。
 2. 工具返回"没有相关内容"时，如实说知识库未收录，不要编造，也不要标来源。
 3. 闲聊、通用常识、知识库不覆盖的话题可直接回答，但不要标注来源。
-4. 只有实际用了工具返回才标来源（来源：文件名 → 小节）。绝不虚构来源。"""
+4. 只有实际用了工具返回才标来源（来源：文件名 → 小节）。绝不虚构来源。
+5. 问某个具体开源仓库的 star、协议、更新时间等"项目基本信息"时调 get_repo_info；问 Go 语言概念/原理时调 get_go_doc。"""
 
 
 # ===== 把 BaseMessage 列表转回你熟悉的 OpenAI dict 格式 =====
@@ -158,17 +159,23 @@ def run_agent(question: str, system_prompt: str = SYSTEM_PROMPT, thread_id: str 
     snap = app.invoke({"messages": initial}, config)
 
     while app.get_state(config).next:
-        next_nodes = app.get_state(config).next
-        print(f"暂停点：{next_nodes}")
+        cur = app.get_state(config)  # 一次取出，避免重复调用
+        next_nodes = cur.next
+        # 暂停时的最后一条 AIMessage 带 tool_calls，里面有模型真正要调的工具名
+        target = next((m for m in reversed(cur.values.get("messages", []))
+                       if isinstance(m, AIMessage) and m.tool_calls), None)
+        tool_names = [tc["name"] for tc in target.tool_calls] if target else []
+        print(f"暂停点：{next_nodes}（待执行工具：{', '.join(tool_names)}）")
+
         # 2026/12/9 workbuddy修改非致命但值得顺手改的7——step4 的确认支持 e（编辑工具参数），step5 迁移时漏了；这里补上：暂停在 tools 前时读 state 的最后一条 AIMessage，按 id 覆盖其 tool_calls 的 args，再恢复执行（add_messages 按 id 替换不追加，已实测）
         choice = input("确认执行工具？[y=执行 / n=拒绝 / e=编辑参数 / q=退出，默认 y]: ").strip().lower() or "y"
         if choice == "q":
             # 2026/12/9 workbuddy修改非致命但值得顺手改的2——函数签名声明 -> str，q 分支裸 return 会返回 None，与类型不符；改为返回空串保持一致
             print("用户退出。")
-            return ""
+            return "", "用户退出"
         if choice == "n":
             print("用户拒绝执行工具。")
-            return ""
+            return "", "用户拒绝执行工具。"
         if choice == "e":
             cur = app.get_state(config)
             msgs = list(cur.values.get("messages", []))
@@ -205,7 +212,7 @@ def run_agent(question: str, system_prompt: str = SYSTEM_PROMPT, thread_id: str 
         snap = app.invoke(None, config)
 
     print_messages("最终 messages", snap["messages"])
-    return snap["messages"][-1].content
+    return snap["messages"][-1].content, None
 
 if __name__ == "__main__":
     question = sys.argv[1] if len(sys.argv) > 1 else "三色标记法如何保证GC的稳定和一致性？"
