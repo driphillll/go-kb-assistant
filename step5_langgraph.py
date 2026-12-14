@@ -3,14 +3,18 @@ import os
 import sys
 import uuid
 
+from dotenv import load_dotenv
 from langchain_core.messages import SystemMessage, HumanMessage, ToolMessage, AIMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.constants import START, END
 from langgraph.graph import MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
-from openai import OpenAI
+from langfuse.openai import OpenAI
+from langfuse import observe, get_client
 
 from tools import TOOLS_CALL_SCHEMA, TOOL_IMPL
+
+load_dotenv()
 
 client = OpenAI(
     api_key=os.getenv("OPENAI_API_KEY", "ollama"),
@@ -140,6 +144,7 @@ def build_graph():
     return build
 
 # 2026/12/9 workbuddy修改非致命但值得顺手改的3——thread_id 每次 uuid4 随机导致 MemorySaver 的 checkpoint 无法复用、不能续聊；改为可选参数，传入则复用同一会话，不传仍按原行为随机
+@observe(name="step5_agent_run")
 def run_agent(question: str, system_prompt: str = SYSTEM_PROMPT, thread_id: str | None = None) -> str:
     app = build_graph().compile(
         checkpointer=MemorySaver(),
@@ -218,3 +223,4 @@ if __name__ == "__main__":
     question = sys.argv[1] if len(sys.argv) > 1 else "三色标记法如何保证GC的稳定和一致性？"
 
     run_agent(question)
+    get_client().flush()
