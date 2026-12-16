@@ -5,6 +5,7 @@ import uuid
 
 from dotenv import load_dotenv
 from langchain_core.messages import SystemMessage, HumanMessage, ToolMessage, AIMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.constants import START, END
 from langgraph.graph import MessagesState, StateGraph
@@ -77,10 +78,14 @@ def to_openai_messages(messages: list):
     return out
 
 ## 定义Node节点
-def plan(state: MessagesState) -> dict:
+def plan(state: MessagesState, config: RunnableConfig) -> dict:
     # 2026/12/9 workbuddy修改非致命但值得顺手改的5——CALL_N 用模块级全局，多次 run_agent 会累加且并发不安全；改为按 state 里已有 AIMessage 条数推断本轮次数，无额外状态
     plan_no = sum(1 for m in state["messages"] if isinstance(m, AIMessage)) + 1
     print(f"\n  [PLAN 第 {plan_no} 次进入]")
+
+    # 2026/12/16 新增——thinking 由 run_agent 经 config['configurable'] 传入，默认 False（与旧行为一致）；
+    # LangGraph 会自动把 invoke 的 config 注入节点第二个参数，无需改 build_graph、无需闭包工厂
+    enable_thinking = config.get("configurable", {}).get("thinking", False)
 
     ## plan 主要是调用llm
     response = client.chat.completions.create(
@@ -88,7 +93,7 @@ def plan(state: MessagesState) -> dict:
         messages=to_openai_messages(state["messages"]),
         tools=TOOLS_CALL_SCHEMA,
         tool_choice="auto",
-        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        extra_body={"chat_template_kwargs": {"enable_thinking": enable_thinking}},
     )
     msg = response.choices[0].message if response.choices else None
     if msg is None:
@@ -123,7 +128,8 @@ def plan(state: MessagesState) -> dict:
         })
 
     # 3) 用关键字参数构造 AIMessage：
-    #    不能写 AIMessage(assistant_msg)——第一个位置参数是 content，塞 dict 会 ValidationError
+    #    不能写 AIMessage(assistant_msg)——第一个位置参数
+    #    是 content，塞 dict 会 ValidationError
     return {"messages": [AIMessage(content=content, tool_calls=lc_calls)]}
 
 
@@ -136,7 +142,10 @@ def build_graph():
         return _GRAPH_BUILDER
     build = StateGraph(MessagesState)
     build.add_node("plan", plan)
-    build.add_node("tools", ToolNode(list(TOOL_IMPL.values())))
+    # 2026/12/16 修复——handle_tool_errors 必须是 True：字符串会把每条错误替换成固定话术，
+    # 丢掉 raise 里的"数字太小/太大"真实信息，模型只能瞎猜(实测 50,75,62,37,87...)。
+    # 想带真实信息就是用 True(回填 Error: ValueError('数字太小，请调大参数'))，或传 callable 自己拼。
+    build.add_node("tools", ToolNode(list(TOOL_IMPL.values()), handle_tool_errors=True))
     build.add_edge(START, "plan")
     build.add_conditional_edges("plan", tools_condition, {"tools": "tools", END: END})
     build.add_edge("tools", "plan")
@@ -145,12 +154,13 @@ def build_graph():
 
 # 2026/12/9 workbuddy修改非致命但值得顺手改的3——thread_id 每次 uuid4 随机导致 MemorySaver 的 checkpoint 无法复用、不能续聊；改为可选参数，传入则复用同一会话，不传仍按原行为随机
 @observe(name="step5_agent_run")
-def run_agent(question: str, system_prompt: str = SYSTEM_PROMPT, thread_id: str | None = None) -> str:
+def run_agent(question: str, system_prompt: str = SYSTEM_PROMPT, thread_id: str | None = None, thinking: bool = False) -> str:
     app = build_graph().compile(
         checkpointer=MemorySaver(),
         interrupt_before=["tools"],
     )
-    config = {"configurable": {"thread_id": thread_id or f"step5-{uuid.uuid4()}"}}
+    # 2026/12/16 新增——把 thinking 开关塞进 config，plan 节点从 config 读取（默认 False，向后兼容）
+    config = {"configurable": {"thread_id": thread_id or f"step5-{uuid.uuid4()}", "thinking": thinking}}
 
     initial = [
         SystemMessage(content=system_prompt),

@@ -131,11 +131,26 @@ def _cosine(a, b):
 
 
 def rag_search(question, top_k=3, index=None):
+    # ① index=None 是默认参数：不传时为 None，`or` 右侧的 build_index() 会执行；
+    #    传了现成索引（如主程序已 build 好的 idx）就直接复用，避免每次重复建库。
     index = index or build_index()
+
+    # ② embed() 收"文本列表"、返回"向量列表"，[0] 取出第一个（这里只有一个）向量。
+    #    关键：问题必须和文档块用同一个模型编码，两者才落在同一语义空间、可比 cosine。
+    #    为什么必须包 [question]：embed 内部是 for t in texts，若直接传字符串，
+    #    Python 会逐字符遍历，把问题拆成单字去向量化，[0] 只拿到第一个字的向量（隐性坑）。
+    #    列表包一层 = 让"建库传 N 条"和"检索传 1 条"复用同一个 embed 函数。
     qvec = embed([question])[0]
+
+    # ③ scored 的元素形如 (相似度分数, chunk字典)，例如 (0.82, {"source": ..., ...})。
     scored = []
+    # ④ zip 按位置配对两个等长列表：第 i 个 chunk 配第 i 个向量
+    #    （建库时 chunks 和 vectors 是同一批、按顺序写进索引的，所以下标天然对齐）。
     for chunk, vec in zip(index["chunks"], index["vectors"]):
-        scored.append((_cosine(qvec, vec), chunk))
+        scored.append((_cosine(qvec, vec), chunk))  # 元组第 0 项=分数，第 1 项=原文块
+
+    # ⑤ key=lambda x: x[0] 表示"拿元组的第 0 项（分数）当排序键"；
+    #    reverse=True 表示从高到低。排完序 scored[0] 就是最相关的块，下面的 top_k 切片才有意义。
     scored.sort(key=lambda x: x[0], reverse=True)
 
     ## 原来的———— # 无条件取前 3，不管相似度多低
