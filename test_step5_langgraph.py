@@ -4,13 +4,21 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.constants import END
 from langgraph.graph import StateGraph, MessagesState
 from langgraph.prebuilt import ToolNode
+from langfuse import get_client   # 2026/12/16 修复：原误写 from langgraph_sdk import get_client，那返回的是 LangGraphClient（连 Server 用），没有 flush()；要 flush trace 的是 LangFuse 的 client
 
 from step5_langgraph import run_agent
 
-
 class Test(TestCase):
     def test_run_agent(self):
-        msg, error = run_agent("gin 这个仓库有多少 star？")
+        sys_customized = """你在玩"数字炸弹"猜数字游戏。
+- 目标数字在 0~100 之间。
+- 每轮只调用 digital_boom(num) 工具传入你猜的数字。
+- 工具返回"数字太小"就往大猜，"数字太大"就往小猜，用二分法逼近。
+- 直到返回"答对了"结束。
+现在直接调用工具猜第一个数（建议从 50 开始），不要向用户提问。"""
+        # msg, error = run_agent("gin 这个仓库有多少 star？", sys_customized)
+        msg, error = run_agent("现在玩数字炸弹游戏，看看你几次能猜中数字", sys_customized, thinking=True)
+        get_client().flush()
         if error is not None:
             self.fail()
         else:

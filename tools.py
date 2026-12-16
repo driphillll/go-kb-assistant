@@ -1,4 +1,5 @@
 import json
+import random
 import re
 
 import httpx
@@ -86,6 +87,28 @@ def get_repo_info(owner: str, repo: str) -> str:
     text = json.dumps(info, ensure_ascii=False, indent=2)
     return text[:MAX_CHARS] + "\n...(已截断)" if len(text) > MAX_CHARS else text
 
+###############################  test crash excepion tool ###########################
+
+# 模块加载时设置随机种子（全局固定，程序运行期间不再改变）
+SEED = 42          # 想复现就固定这个值；想每次不同可改成 None
+random.seed(SEED)
+# 全局目标数字，整个程序运行期间保持不变
+random_boom: int = random.randint(0, 100)
+
+def digital_boom(num: int = 50) -> str:
+    """数字炸弹（猜数字游戏）
+    用户随机传入一个0~100的数字，如果没传默认传入50
+    当用户传入一个数字过大，会抛出数字过大的异常；当用户传入一个数字过小，会抛出数字过小的异常。
+    当用户传入的数字和实际数字一致，则返回正确
+    """
+    if num < random_boom:
+        raise ValueError("数字太小，请调大参数")
+    elif num > random_boom:
+        raise ValueError("数字太大，请调小参数")
+    else:
+        return "答对了"
+
+#####################################################################################
 
 ###############################  declare tools  #####################################
 
@@ -93,6 +116,7 @@ TOOL_IMPL = {
     "get_go_doc": get_go_doc,
     "list_symbols": list_symbols,
     "get_repo_info": get_repo_info,
+    "digital_boom": digital_boom
 }
 
 TOOLS_CALL_SCHEMA = [
@@ -136,6 +160,19 @@ TOOLS_CALL_SCHEMA = [
                 },
                 "required": ["owner", "repo"],
             },
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "digital_boom",
+            "description": "测试异常用",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "num": {"type": "integer", "description": "传入的数字炸弹的数字"},
+                }
+            }
         }
     },
 ]
