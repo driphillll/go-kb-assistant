@@ -33,6 +33,14 @@ CORPUS_DIR = BASE_DIR / "corpus"
 INDEX_FILE = BASE_DIR / "rag_index.json"          # 简易持久化：存 chunk + 向量
 EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
 
+# 【硬化点 5｜0.60 阈值标定留痕】
+# 硬化前：0.60 直接写在 rag_search 的过滤条件里（魔法数字），没有标定依据。
+# 硬化后：提成常量并留痕。v1 基线（21 块、nomic-embed-text:v1.5）：
+#   正例命中率 77% (17/22)、负例拒答率 0% (0/6)；
+#   库外负例 top1 0.642~0.730 全过 0.60，库内正确小节却低到 0.600~0.671。
+#   结论：绝对阈值两头失效，0.60 只是当前基线留痕，后续由关键词门控 + BM25 替代。
+SCORE_THRESHOLD = 0.60
+
 client = OpenAI(
     api_key=os.getenv("OPENAI_API_KEY", "ollama"),
     base_url=os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1"),
@@ -95,8 +103,12 @@ def embed(texts):
 # 计算文档指纹(corpus 内容哈希)，没变化就复用旧索引，避免每次重算。
 # ------------------------------------------------------------
 def _corpus_fingerprint(chunks):
+    # 【硬化点 3｜fingerprint 加 model 校验】
+    # 硬化前：只哈希 id + text，换 EMBED_MODEL 时指纹不变，旧模型的向量会被继续复用，
+    #         与新模型的问句向量不在同一语义空间，静默算错且无从察觉。
+    # 硬化后：把 EMBED_MODEL 一并纳入指纹，换模型必然触发重建。
     joined = "".join(c["id"] + c["text"] for c in chunks)
-    return hashlib.md5(joined.encode("utf-8")).hexdigest()
+    return hashlib.md5((EMBED_MODEL + joined).encode("utf-8")).hexdigest()
 
 
 def build_index(force=False):
@@ -105,13 +117,20 @@ def build_index(force=False):
 
     if INDEX_FILE.exists() and not force:
         saved = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
-        if saved.get("fingerprint") == fp:
-            print(f"[索引] 复用现有索引（{len(saved['chunks'])} 个块），指纹一致。")
+        # 【硬化点 3b｜双保险】除指纹外再显式核对索引里的 model 字段
+        if saved.get("fingerprint") == fp and saved.get("model") == EMBED_MODEL:
+            print(f"[索引] 复用现有索引（{len(saved['chunks'])} 个块），指纹与模型一致。")
             return saved
+        print(f"[索引] 指纹或模型已变化（旧 model={saved.get('model')}，当前 {EMBED_MODEL}），准备重建。")
 
     print(f"[索引] 开始构建：{len(chunks)} 个块，embedding 模型={EMBED_MODEL} ...")
     vecs = embed([c["text"] for c in chunks])
-    index = {"fingerprint": fp, "model": EMBED_MODEL, "chunks": chunks, "vectors": vecs}
+    # 【硬化点 2a｜显式 id 绑定】
+    # 硬化前：vectors 是与 chunks 等长的平行列表，检索靠 zip 按下标配对（隐含契约），
+    #         任一侧增删/重排都会静默错配且不报错。
+    # 硬化后：vectors 改成 {chunk_id: 向量} 字典，向量与块通过 id 显式绑定。
+    vec_by_id = {c["id"]: v for c, v in zip(chunks, vecs)}
+    index = {"fingerprint": fp, "model": EMBED_MODEL, "chunks": chunks, "vectors": vec_by_id}
     INDEX_FILE.write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
     print(f"[索引] 已写入 {INDEX_FILE.name}")
     return index
@@ -124,9 +143,25 @@ def build_index(force=False):
 # 精确匹配，而是语义相似度匹配，所以问法变了也能命中。
 # ------------------------------------------------------------
 def _cosine(a, b):
+    # 【硬化点 4｜归一化 + 点积对齐 IndexFlatIP】
+    # 硬化前：手写余弦 = 点积 / (|a|*|b|)，只当独立公式看，不清楚与向量库的关系。
+    # 硬化后：点明等价关系，计算路径不变——nomic-embed-text 输出已 L2 归一化（|a|≈|b|≈1），
+    #         故 cosθ ≈ a·b；FAISS IndexFlatIP 做的正是「归一化向量 + 内积」，
+    #         手写 zip+余弦与 IndexFlat 等价。按总纲贯穿原则：理解等价即可，不必自研/引入 FAISS。
+    # 余弦相似度：衡量两个向量"方向是否一致"，取值 [-1, 1]。
+    # 关键直觉：只比方向、不比长度——两段文字若语义相同，即使向量模长不同，
+    # 夹角也接近 0，cos 接近 1；所以比欧氏距离更适合做文本相关性打分。
+    # 公式：cosθ = (a·b) / (|a| × |b|)
+    #   分子点积：方向越一致越大；分母把两个向量长度归一化掉，只剩夹角信息。
+    # 类比 C++：a、b 都是 768 维 float 数组，这里就是手写的一趟点积 + 两趟平方和。
+    # ① 点积 a·b：对应维度相乘再求和。又见 zip——按位置配对两个等长向量。
     dot = sum(x * y for x, y in zip(a, b))
+    # ② |a|、|b| 模长：各维度平方和开根号（**0.5 等价于 math.sqrt，省一次 import）。
     na = sum(x * x for x in a) ** 0.5
     nb = sum(y * y for y in b) ** 0.5
+    # ③ 相除得 cosθ。+1e-10 是防除零：若某向量全是 0（na 或 nb 为 0），
+    #    直接除会 ZeroDivisionError；加极小量兜底，对正常结果几乎无影响。
+    #    nomic-embed-text 输出已 L2 归一化（模长≈1），理论上分母≈1，但保留这行更稳。
     return dot / (na * nb + 1e-10)
 
 
@@ -140,22 +175,36 @@ def rag_search(question, top_k=3, index=None):
     #    为什么必须包 [question]：embed 内部是 for t in texts，若直接传字符串，
     #    Python 会逐字符遍历，把问题拆成单字去向量化，[0] 只拿到第一个字的向量（隐性坑）。
     #    列表包一层 = 让"建库传 N 条"和"检索传 1 条"复用同一个 embed 函数。
+    # 【硬化点 1｜死码核查结论】
+    # 硬化前清单疑 L151-154 是"孤立死码"；核对后实为解释 embed([question])
+    # 为什么必须包列表的防坑注释（直接传字符串会被逐字符遍历），有教学价值，保留不改。
     qvec = embed([question])[0]
+
+    # 【硬化点 2b｜显式 id 绑定，兼容旧索引】
+    # 硬化前：for chunk, vec in zip(index["chunks"], index["vectors"]) 按位置配对，
+    #         隐含"两列表长度相同且顺序一致"的契约，zip 还会按短列表静默截短。
+    # 硬化后：统一转成 id -> 向量映射，再按 chunk["id"] 显式取值；
+    #         旧的平行列表索引仍能读（向后兼容），新索引已是 dict 结构。
+    chunks = index["chunks"]
+    raw_vecs = index["vectors"]
+    assert len(chunks) == len(raw_vecs), "chunks 与 vectors 数量不一致，索引可能损坏"
+    if isinstance(raw_vecs, dict):
+        vec_by_id = raw_vecs
+    else:
+        vec_by_id = {c["id"]: v for c, v in zip(chunks, raw_vecs)}
 
     # ③ scored 的元素形如 (相似度分数, chunk字典)，例如 (0.82, {"source": ..., ...})。
     scored = []
-    # ④ zip 按位置配对两个等长列表：第 i 个 chunk 配第 i 个向量
-    #    （建库时 chunks 和 vectors 是同一批、按顺序写进索引的，所以下标天然对齐）。
-    for chunk, vec in zip(index["chunks"], index["vectors"]):
-        scored.append((_cosine(qvec, vec), chunk))  # 元组第 0 项=分数，第 1 项=原文块
-
+    for chunk in chunks:
+        scored.append((_cosine(qvec, vec_by_id[chunk["id"]]), chunk))
     # ⑤ key=lambda x: x[0] 表示"拿元组的第 0 项（分数）当排序键"；
     #    reverse=True 表示从高到低。排完序 scored[0] 就是最相关的块，下面的 top_k 切片才有意义。
     scored.sort(key=lambda x: x[0], reverse=True)
 
     ## 原来的———— # 无条件取前 3，不管相似度多低
     # hits = scored[:top_k]
-    hits = [(s, c) for s, c in scored[:top_k] if s >= 0.60]  # 低相似的丢弃
+    # 【硬化点 5｜使用标定常量】
+    hits = [(s, c) for s, c in scored[:top_k] if s >= SCORE_THRESHOLD]  # 低相似的丢弃
     print(f"      [RAG检索] top-{top_k} 命中：" +
           ", ".join(f"{c['source']}#{c['section']}({s:.3f})" for s, c in hits))
     if not hits:
