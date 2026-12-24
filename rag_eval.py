@@ -5,9 +5,14 @@ rag_eval.py —— RAG 检索评测脚本
       这是模块一阶段三验收、模块二 W5 Evals 报告、以及 FDE 面试最吃的量化证据。
 
 用法：
-  1. 在下方 GOLDEN 里填金标准问题（目标 20~30 条，已放 8 条种子）
+  1. 在下方 GOLDEN 里填金标准问题（目标 20~30 条；v2 已扩到 28 条）
   2. 运行：.venv\\Scripts\\python.exe rag_eval.py
-  3. 每次改 rag_core.py（阈值/分块/加 BM25/重排），重跑一次，把数字记进表格
+  3. 每次改语料/rag_core.py（阈值/分块/加 BM25/重排），重跑一次，把数字记进表格
+
+v2 口径留痕：corpus/go_kb.md 从 21 块扩到 55 块后，原 OUT_OF_SCOPE 6 条主题
+（三色标记法/GC 触发/逃逸分析/泛型/pprof/反射）全部入股并迁至 GOLDEN，
+OUT_OF_SCOPE 整组换新。因此 v2 分数与 v1 基线（77% 命中 / 0% 拒答）不是同一套题，
+对照时须注明「评测集升 v2」，这是语料覆盖变化带来的口径变更。
 
 依赖：rag_core.py 的 build_index() / rag_search()
 """
@@ -42,15 +47,24 @@ GOLDEN = [
     {"q": "WithTimeout 和 WithDeadline 用来干什么？", "expect": "超时控制"},
     {"q": "M 为什么要绑定 P 才能执行 G？", "expect": "三者关系"},
     {"q": "某个 P 的本地队列空了怎么办？", "expect": "work stealing"},
+    # —— v2 评测集：语料扩充后新增 GC 相关 + 原 OUT_OF_SCOPE 中已入股的 4 条迁正例 ——
+    {"q": "三色标记法是什么？", "expect": "三色标记法"},
+    {"q": "Go 的 GC 什么时候触发？", "expect": "GC 触发时机"},
+    {"q": "Go 的逃逸分析是怎么做的？", "expect": "逃逸分析"},
+    {"q": "Go 泛型怎么用类型约束？", "expect": "类型约束"},
+    {"q": "pprof 怎么定位 CPU 热点？", "expect": "CPU 热点定位"},
+    {"q": "Go 的反射是怎么实现的？", "expect": "反射三定律"},
 ]
 
+# v2 负例：原 6 条中前 6 个主题已全部补进 corpus/go_kb.md，故整组换新；
+# 选库内确实没有、且措辞不与现有 16 个主题撞车的题，用来测拒答能力。
 OUT_OF_SCOPE = [
-    {"q": "三色标记法是什么？", "note": "库内无 GC 内容"},
-    {"q": "Go 的 GC 什么时候触发？", "note": "库内无 GC 内容"},
-    {"q": "Go 的逃逸分析是怎么做的？", "note": "库内无编译器内容"},
-    {"q": "Go 泛型怎么用类型约束？", "note": "库内无泛型内容"},
-    {"q": "pprof 怎么定位 CPU 热点？", "note": "库内无性能剖析内容"},
-    {"q": "Go 的反射是怎么实现的？", "note": "库内无 reflect 内容"},
+    {"q": "Python 的 GIL 锁是怎么实现的？", "note": "库内无 Python 内容"},
+    {"q": "Rust 的借用检查器如何保证内存安全？", "note": "库内无 Rust 内容"},
+    {"q": "Kubernetes 的 Operator 模式怎么开发？", "note": "库内无 K8s 内容"},
+    {"q": "TCP 拥塞控制里的慢启动是什么？", "note": "库内无网络协议内容"},
+    {"q": "MySQL 的 MVCC 事务隔离怎么实现？", "note": "库内无数据库内容"},
+    {"q": "React 的 Hooks 为什么不能在条件里调用？", "note": "库内无前端内容"},
 ]
 
 # rag_core.py 第 172 行拒答时返回的固定文案，做成常量，避免两处字符串写岔
