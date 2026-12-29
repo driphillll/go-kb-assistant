@@ -20,7 +20,9 @@ import os
 import re
 import sys
 import json
+import math
 import hashlib
+from collections import Counter
 from pathlib import Path
 
 from openai import OpenAI
@@ -111,6 +113,159 @@ def _corpus_fingerprint(chunks):
     return hashlib.md5((EMBED_MODEL + joined).encode("utf-8")).hexdigest()
 
 
+# ------------------------------------------------------------
+# 【环节 3b】BM25 词法索引（v3 混合检索备用，两种实现二选一，此处只定义不调用）
+#
+# 一、BM25 是什么
+#   Okapi BM25 是信息检索领域最经典的"词法相关性打分"算法，可以看作 TF-IDF 的改进版。
+#   它和向量余弦是互补的两路，正好治当前 0.60 绝对阈值两头失效的病：
+#     - 余弦（稠密向量）：把文本压成 768 维向量，擅长"字面不同但语义相近"；
+#       缺点是语义空间稠密，库外问题（如 Python GIL）也总能蹭到 0.64~0.73，
+#       所以光靠调绝对阈值挡不住库外、还会误杀库内。
+#     - BM25（稀疏词项）：只数字面词频、不做语义泛化；库外问题的关键词在词表里
+#       df=0 -> BM25 分数全为 0，天然适合做"关键词门控 / 直接拒答"。
+#
+# 二、打分公式（对查询 Q 里每个出现在文档 D 中的词 t 求和）
+#     score(D, Q) = Σ IDF(t) × f(t,D)·(k1+1) / [ f(t,D) + k1·(1 − b + b·|D|/avgdl) ]
+#     IDF(t)      = ln( 1 + (N − n(t) + 0.5) / (n(t) + 0.5) )
+#
+#   N      = 文档总数（本项目当前 55 块）
+#   n(t)   = 含词 t 的文档数，即 df（document frequency）
+#   f(t,D) = 词 t 在文档 D 中出现的次数，即 tf（term frequency）
+#   |D|    = 文档 D 的词数；avgdl = 所有文档的平均词数
+#   k1     ≈ 1.2~2.0，控制"词频饱和"：f 增大时分子分母同步增长，分数趋近上界 (k1+1)，
+#            即命中 1→5 次加分明显、10→50 次几乎不加分，防止堆词刷分（边际递减）
+#   b      ≈ 0.75，控制"长度归一化"：长文档 |D| 大、分母大、分数被压低，
+#            需要更多命中才比得过短文档；b=0 表示完全不惩罚文档长度
+#
+#   三项直觉：IDF 管"这个词稀不稀有"、TF 饱和管"多命中几次值不值钱"、
+#             长度归一化管"文档长是不是白占了便宜"。
+#
+# 三、中文分词这个坑（本项目 corpus/go_kb.md 中文为主，必须处理）
+#   英文可以直接 split() 按空格切，中文不行：整段话会被当成 1 个 token，BM25 直接失效。
+#   下面的 _tokenize 用零依赖的最小方案：中文取相邻字 bigram（2 字词），
+#   英文/数字按 [a-z0-9_]+ 整词切，全部转小写。例如
+#     "三色标记法 goroutine" -> ["goroutine", "三色", "色标", "标记", "记法"]
+#   想更准可换 jieba 分词，但会多一个依赖；先用 bigram 跑通前后对照再决定。
+#
+# 四、为什么给两个函数
+#   手写版（build_bm25_manual）能看清每一步、零新依赖；库版（build_bm25_ranklib）
+#   调 rank_bm25.BM25Okapi，省事且工业界常用。两者共用 _tokenize 与同样的 k1/b，
+#   同一 query 的打分应几乎一致（浮点误差除外）——这正是"理解等价即可"的实证。
+#   两个函数名不同，且本区块不改动 build_index / rag_search 的任何调用处。
+# ------------------------------------------------------------
+def _tokenize(text):
+    """把文本切成 BM25 用的 token 列表：中文 bigram + 英文/数字整词（零依赖）。
+
+    类比 Go：先把 UTF-8 字符串转小写，再按正则抽出词元；中文没有空格分隔，
+    所以额外用滑窗取相邻 2 字词。两版 BM25 必须共用本函数，否则分词口径不同
+    就无法做分数对照。
+    """
+    text = text.lower()
+    # ① 英文/数字整词：goroutine、mutex、go1 等按词边界整体抽出
+    words = re.findall(r"[a-z0-9_]+", text)
+    # ② 连续汉字串滑窗取 bigram；单字成串时保留单字，避免丢信息
+    cjk_bigrams = []
+    for han in re.findall(r"[\u4e00-\u9fff]+", text):
+        if len(han) == 1:
+            cjk_bigrams.append(han)
+        else:
+            cjk_bigrams.extend(han[i:i + 2] for i in range(len(han) - 1))
+    return words + cjk_bigrams
+
+
+def build_bm25_manual(chunks, k1=1.5, b=0.75):
+    """【实现一：手写 BM25 词法索引】只建"文档侧词频统计"，不预先算 query-doc 分数。
+
+    参数：
+      chunks : load_and_split() 返回的块列表，每块含 id / text 等字段
+      k1, b  : BM25 超参，默认 1.5 / 0.75（与 rank_bm25.BM25Okapi 默认一致，便于对照）
+
+    返回 dict（按 chunk_id 显式绑定，与 index["vectors"] 的风格一致）：
+      {
+        "engine": "manual", "k1": 1.5, "b": 0.75,
+        "N": 文档总数, "avgdl": 平均词数,
+        "doc_len": {chunk_id: 该块 token 总数},
+        "tf":      {chunk_id: {词: 出现次数}},
+        "df":      {词: 含该词的文档数},
+        "idf":     {词: 逆文档频率},
+      }
+
+    为什么索引里没有分数：查询 Q 是运行时才输入的，建索引时并不知道 Q，
+    所以只能先存 tf / df / 文档长度，等 query 来了再代公式现算每块得分。
+    """
+    # ① 每块分词：{chunk_id: [token, ...]}，用 id 做键而非列表下标，避免错配
+    docs = {c["id"]: _tokenize(c["text"]) for c in chunks}
+    N = len(docs)
+    doc_len = {cid: len(toks) for cid, toks in docs.items()}
+    avgdl = sum(doc_len.values()) / N if N else 0.0
+
+    # ② tf：Counter ≈ Go 的 map[string]int 计数器，统计每块里各词出现几次
+    tf = {cid: Counter(toks) for cid, toks in docs.items()}
+
+    # ③ df：逐"块"累加，同一块里某词出现 5 次，df 也只 +1（数的是文档数不是次数）
+    df = Counter()
+    for freqs in tf.values():
+        for term in freqs:          # 遍历 dict 的键 = 该块出现过的不同词
+            df[term] += 1
+
+    # ④ IDF：+0.5 平滑（Robertson-Sparck Jones），外层 +1 保证非负；
+    #    max(0, ...) 与 rank_bm25 对齐，避免某词出现在超过一半文档时 IDF 为负。
+    #    直觉：词越罕见（n(t) 越小），(N−n+0.5)/(n+0.5) 越大，权重越高。
+    idf = {
+        term: max(0.0, math.log(1.0 + (N - n + 0.5) / (n + 0.5)))
+        for term, n in df.items()
+    }
+    return {
+        "engine": "manual", "k1": k1, "b": b,
+        "N": N, "avgdl": avgdl,
+        "doc_len": doc_len, "tf": tf, "df": dict(df), "idf": idf,
+    }
+
+
+def build_bm25_ranklib(chunks, k1=1.5, b=0.75):
+    r"""【实现二：调用 rank_bm25 库】用 BM25Okapi 建词法索引，与手写版二选一。
+
+    前置：当前 .venv 尚未安装 rank_bm25，如需使用请先执行：
+      .venv\Scripts\python.exe -m pip install rank_bm25 -i https://pypi.tuna.tsinghua.edu.cn/simple
+    这里用"函数内延迟 import"：没装库也不影响 rag_core.py 本身导入和余弦检索。
+
+    库怎么用：
+      BM25Okapi 接收 list[list[str]]（每块文档一个 token 列表），内部自动完成
+      tf / df / 文档长度 / IDF 的统计；检索时调
+        bm25.get_scores(_tokenize(question))
+      返回一个与 corpus 等长的一维分数数组：第 i 个分数对应 corpus[i]。
+      注意它按"数组下标"索引，所以本函数额外返回 order 把下标显式映射到 chunk_id，
+      不要再靠 zip 去猜顺序。
+
+    与手写版的差别：
+      手写版返回纯 dict，可直接 json.dumps 存进 rag_index.json；
+      库版返回的 "bm25" 是 Python 对象，不能 JSON 序列化，落盘需另存
+      corpus + order 再在加载时重建 BM25Okapi 对象。
+    """
+    try:
+        from rank_bm25 import BM25Okapi
+    except ImportError as exc:
+        raise ImportError(
+            "未安装 rank_bm25；如需使用库版 BM25，请先执行："
+            r".venv\Scripts\python.exe -m pip install rank_bm25 "
+            r"-i https://pypi.tuna.tsinghua.edu.cn/simple"
+        ) from exc
+
+    corpus = [_tokenize(c["text"]) for c in chunks]
+    order = [c["id"] for c in chunks]    # 显式保存"下标 -> chunk_id"映射
+    bm25 = BM25Okapi(corpus, k1=k1, b=b)  # k1 控词频饱和，b 控长度归一化
+    doc_len = {cid: len(toks) for cid, toks in zip(order, corpus)}
+    N = len(corpus)
+    avgdl = sum(doc_len.values()) / N if N else 0.0
+    return {
+        "engine": "rank_bm25", "k1": k1, "b": b,
+        "N": N, "avgdl": avgdl, "doc_len": doc_len,
+        "bm25": bm25,      # 真正的检索对象：bm25.get_scores(_tokenize(question))
+        "order": order,    # 分数数组第 i 项对应 order[i]
+    }
+
+
 def build_index(force=False):
     chunks = load_and_split()
     fp = _corpus_fingerprint(chunks)
@@ -130,7 +285,13 @@ def build_index(force=False):
     #         任一侧增删/重排都会静默错配且不报错。
     # 硬化后：vectors 改成 {chunk_id: 向量} 字典，向量与块通过 id 显式绑定。
     vec_by_id = {c["id"]: v for c, v in zip(chunks, vecs)}
-    index = {"fingerprint": fp, "model": EMBED_MODEL, "chunks": chunks, "vectors": vec_by_id}
+    index = {
+        "fingerprint": fp,
+        "model": EMBED_MODEL,
+        "chunks": chunks,
+        "vectors": vec_by_id,
+        "bm25": build_bm25_ranklib(chunks),
+    }
     INDEX_FILE.write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
     print(f"[索引] 已写入 {INDEX_FILE.name}")
     return index
