@@ -103,9 +103,9 @@ def evaluate(index=None, top_k=3):
     for neg_case in OUT_OF_SCOPE:
         nq = neg_case["q"]
         nresult = rag_search(nq, top_k=top_k, index=index)
-        if REFUSAL_MARK in nresult:
+        if REFUSAL_MARK in nresult:   # 有拒答文案 → 拒答成功
             refused += 1
-        else:
+        else:                         # 返回了别的内容 → 记为 LEAK
             leaks.append((nq, nresult))
 
     neg_total = len(OUT_OF_SCOPE)
