@@ -114,7 +114,8 @@ def _corpus_fingerprint(chunks):
 
 
 # ------------------------------------------------------------
-# 【环节 3b】BM25 词法索引（v3 混合检索备用，两种实现二选一，此处只定义不调用）
+# 【环节 3b】BM25 词法索引（v3 混合检索备用；build_index 已调本区块建统计并落盘，
+#             rag_search 尚未接入 BM25 融合打分，待写 bm25_score）
 #
 # 一、BM25 是什么
 #   Okapi BM25 是信息检索领域最经典的"词法相关性打分"算法，可以看作 TF-IDF 的改进版。
@@ -148,11 +149,15 @@ def _corpus_fingerprint(chunks):
 #     "三色标记法 goroutine" -> ["goroutine", "三色", "色标", "标记", "记法"]
 #   想更准可换 jieba 分词，但会多一个依赖；先用 bigram 跑通前后对照再决定。
 #
-# 四、为什么给两个函数
+# 四、为什么给两个函数 + 统一口径（2026-12-29 规整）
 #   手写版（build_bm25_manual）能看清每一步、零新依赖；库版（build_bm25_ranklib）
-#   调 rank_bm25.BM25Okapi，省事且工业界常用。两者共用 _tokenize 与同样的 k1/b，
-#   同一 query 的打分应几乎一致（浮点误差除外）——这正是"理解等价即可"的实证。
-#   两个函数名不同，且本区块不改动 build_index / rag_search 的任何调用处。
+#   调 rank_bm25.BM25Okapi 统计词项，并转成与手写版同构的纯 dict。
+#   两版共用 _tokenize、同样的 k1/b/epsilon 与同一套 ATIRE IDF 公式
+#   （负 IDF 用 epsilon × 平均 IDF 兜底），同一 query 的打分只差浮点误差——
+#   这才是"理解等价即可"的可验证实证。
+#   两版都只返回可 JSON 序列化的纯 dict，可直接落进 rag_index.json；
+#   需要库版 get_scores 做对照时调 load_bm25_okapi() 按需重建对象，不落盘对象。
+#   本区块不改动 build_index / rag_search 的任何调用处。
 # ------------------------------------------------------------
 def _tokenize(text):
     """把文本切成 BM25 用的 token 列表：中文 bigram + 英文/数字整词（零依赖）。
@@ -174,16 +179,16 @@ def _tokenize(text):
     return words + cjk_bigrams
 
 
-def build_bm25_manual(chunks, k1=1.5, b=0.75):
+def build_bm25_manual(chunks, k1=1.5, b=0.75, epsilon=0.25):
     """【实现一：手写 BM25 词法索引】只建"文档侧词频统计"，不预先算 query-doc 分数。
 
     参数：
-      chunks : load_and_split() 返回的块列表，每块含 id / text 等字段
-      k1, b  : BM25 超参，默认 1.5 / 0.75（与 rank_bm25.BM25Okapi 默认一致，便于对照）
+      chunks          : load_and_split() 返回的块列表，每块含 id / text 等字段
+      k1, b, epsilon  : BM25 超参，默认 1.5 / 0.75 / 0.25（与 rank_bm25.BM25Okapi 默认一致，便于对照）
 
     返回 dict（按 chunk_id 显式绑定，与 index["vectors"] 的风格一致）：
       {
-        "engine": "manual", "k1": 1.5, "b": 0.75,
+        "engine": "manual", "k1": 1.5, "b": 0.75, "epsilon": 0.25,
         "N": 文档总数, "avgdl": 平均词数,
         "doc_len": {chunk_id: 该块 token 总数},
         "tf":      {chunk_id: {词: 出现次数}},
@@ -209,39 +214,40 @@ def build_bm25_manual(chunks, k1=1.5, b=0.75):
         for term in freqs:          # 遍历 dict 的键 = 该块出现过的不同词
             df[term] += 1
 
-    # ④ IDF：+0.5 平滑（Robertson-Sparck Jones），外层 +1 保证非负；
-    #    max(0, ...) 与 rank_bm25 对齐，避免某词出现在超过一半文档时 IDF 为负。
+    # ④ IDF：与 rank_bm25.BM25Okapi 完全对齐（ATIRE 变体）
+    #   公式 ln((N − n + 0.5)/(n + 0.5))，注意不含外层 +1。
+    #   此前手写版写成 ln(1 + (N−n+0.5)/(n+0.5))（Robertson-Sparck Jones 变体），
+    #   虽 top3 排序一致，但分数最大差 0.84，不能作为"两版等价"的实证。
+    #   当某词出现在超过一半文档时 IDF 为负，库版用 epsilon × 平均 IDF 兜底，
+    #   这里照搬同一规则，保证两版分数只剩浮点误差。
     #    直觉：词越罕见（n(t) 越小），(N−n+0.5)/(n+0.5) 越大，权重越高。
-    idf = {
-        term: max(0.0, math.log(1.0 + (N - n + 0.5) / (n + 0.5)))
+    raw_idf = {
+        term: math.log((N - n + 0.5) / (n + 0.5))
         for term, n in df.items()
     }
+    average_idf = sum(raw_idf.values()) / len(raw_idf) if raw_idf else 0.0
+    eps = epsilon * average_idf
+    idf = {term: (val if val >= 0 else eps) for term, val in raw_idf.items()}
     return {
-        "engine": "manual", "k1": k1, "b": b,
+        "engine": "manual", "k1": k1, "b": b, "epsilon": epsilon,
         "N": N, "avgdl": avgdl,
         "doc_len": doc_len, "tf": tf, "df": dict(df), "idf": idf,
     }
 
 
-def build_bm25_ranklib(chunks, k1=1.5, b=0.75):
-    r"""【实现二：调用 rank_bm25 库】用 BM25Okapi 建词法索引，与手写版二选一。
+def build_bm25_ranklib(chunks, k1=1.5, b=0.75, epsilon=0.25):
+    r"""【实现二：调用 rank_bm25 库】用 BM25Okapi 统计词法索引，输出可落盘纯 dict。
 
-    前置：当前 .venv 尚未安装 rank_bm25，如需使用请先执行：
+    前置：.venv 需安装 rank_bm25：
       .venv\Scripts\python.exe -m pip install rank_bm25 -i https://pypi.tuna.tsinghua.edu.cn/simple
-    这里用"函数内延迟 import"：没装库也不影响 rag_core.py 本身导入和余弦检索。
+    仍用"函数内延迟 import"：没装库也不影响 rag_core.py 导入和余弦检索。
 
-    库怎么用：
-      BM25Okapi 接收 list[list[str]]（每块文档一个 token 列表），内部自动完成
-      tf / df / 文档长度 / IDF 的统计；检索时调
-        bm25.get_scores(_tokenize(question))
-      返回一个与 corpus 等长的一维分数数组：第 i 个分数对应 corpus[i]。
-      注意它按"数组下标"索引，所以本函数额外返回 order 把下标显式映射到 chunk_id，
-      不要再靠 zip 去猜顺序。
-
-    与手写版的差别：
-      手写版返回纯 dict，可直接 json.dumps 存进 rag_index.json；
-      库版返回的 "bm25" 是 Python 对象，不能 JSON 序列化，落盘需另存
-      corpus + order 再在加载时重建 BM25Okapi 对象。
+    为什么不把 BM25Okapi 对象直接塞进索引（2026-12-29 规整）：
+      对象不能 JSON 序列化，build_index 里 json.dumps(index) 会直接 TypeError，
+      导致索引无法落盘。现在本函数用库算出 df / idf / doc_len 等统计后，
+      转成与 build_bm25_manual 完全同构的纯 dict，可直接写进 rag_index.json；
+      后续 bm25_score(question, index["bm25"]) 一套逻辑就能同时服务两版。
+      需要库版 get_scores 做等价对照时，调 load_bm25_okapi() 按需重建对象。
     """
     try:
         from rank_bm25 import BM25Okapi
@@ -253,17 +259,40 @@ def build_bm25_ranklib(chunks, k1=1.5, b=0.75):
         ) from exc
 
     corpus = [_tokenize(c["text"]) for c in chunks]
-    order = [c["id"] for c in chunks]    # 显式保存"下标 -> chunk_id"映射
-    bm25 = BM25Okapi(corpus, k1=k1, b=b)  # k1 控词频饱和，b 控长度归一化
+    order = [c["id"] for c in chunks]                      # 显式保存"下标 -> chunk_id"映射
+    bm25 = BM25Okapi(corpus, k1=k1, b=b, epsilon=epsilon)  # k1 控词频饱和，b 控长度归一化
     doc_len = {cid: len(toks) for cid, toks in zip(order, corpus)}
-    N = len(corpus)
-    avgdl = sum(doc_len.values()) / N if N else 0.0
+    tf = {cid: Counter(toks) for cid, toks in zip(order, corpus)}
+    df = Counter()
+    for freqs in tf.values():
+        for term in freqs:
+            df[term] += 1
     return {
-        "engine": "rank_bm25", "k1": k1, "b": b,
-        "N": N, "avgdl": avgdl, "doc_len": doc_len,
-        "bm25": bm25,      # 真正的检索对象：bm25.get_scores(_tokenize(question))
-        "order": order,    # 分数数组第 i 项对应 order[i]
+        "engine": "rank_bm25", "k1": k1, "b": b, "epsilon": epsilon,
+        "N": bm25.corpus_size, "avgdl": bm25.avgdl,
+        "doc_len": doc_len, "tf": tf, "df": dict(df),
+        "idf": dict(bm25.idf),   # 直接取库版 IDF（含 epsilon 兜底），与手写版同口径
     }
+
+
+def load_bm25_okapi(chunks, k1=1.5, b=0.75, epsilon=0.25):
+    """按需重建 BM25Okapi 对象，仅用于与 bm25_score 做打分对照，不落盘对象。
+
+    返回 (bm25, order)：bm25.get_scores(_tokenize(question)) 的第 i 项
+    对应 order[i]（chunk_id），仍靠显式映射而非 zip 猜顺序。
+    """
+    try:
+        from rank_bm25 import BM25Okapi
+    except ImportError as exc:
+        raise ImportError(
+            "未安装 rank_bm25；如需使用库版 BM25，请先执行："
+            r".venv\Scripts\python.exe -m pip install rank_bm25 "
+            r"-i https://pypi.tuna.tsinghua.edu.cn/simple"
+        ) from exc
+
+    corpus = [_tokenize(c["text"]) for c in chunks]
+    order = [c["id"] for c in chunks]
+    return BM25Okapi(corpus, k1=k1, b=b, epsilon=epsilon), order
 
 
 def build_index(force=False):
