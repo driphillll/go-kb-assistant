@@ -42,6 +42,9 @@ EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
 #   库外负例 top1 0.642~0.730 全过 0.60，库内正确小节却低到 0.600~0.671。
 #   结论：绝对阈值两头失效，0.60 只是当前基线留痕，后续由关键词门控 + BM25 替代。
 SCORE_THRESHOLD = 0.60
+# 【硬化点 6｜混合检索权重可调】
+# 余弦主语义相近、BM25 主精确词命中；0.5/0.5 为起步值，按 rag_eval.py 前后对照调整。
+COSINE_WEIGHT = 0.5
 
 client = OpenAI(
     api_key=os.getenv("OPENAI_API_KEY", "ollama"),
@@ -418,18 +421,42 @@ def rag_search(question, top_k=3, index=None):
     else:
         vec_by_id = {c["id"]: v for c, v in zip(chunks, raw_vecs)}
 
-    # ③ scored 的元素形如 (相似度分数, chunk字典)，例如 (0.82, {"source": ..., ...})。
-    scored = []
-    for chunk in chunks:
-        scored.append((_cosine(qvec, vec_by_id[chunk["id"]]), chunk))
-    # ⑤ key=lambda x: x[0] 表示"拿元组的第 0 项（分数）当排序键"；
-    #    reverse=True 表示从高到低。排完序 scored[0] 就是最相关的块，下面的 top_k 切片才有意义。
-    scored.sort(key=lambda x: x[0], reverse=True)
+    # # ③ scored 的元素形如 (相似度分数, chunk字典)，例如 (0.82, {"source": ..., ...})。
+    # scored = []
+    # for chunk in chunks:
+    #     scored.append((_cosine(qvec, vec_by_id[chunk["id"]]), chunk))
+    # # ⑤ key=lambda x: x[0] 表示"拿元组的第 0 项（分数）当排序键"；
+    # #    reverse=True 表示从高到低。排完序 scored[0] 就是最相关的块，下面的 top_k 切片才有意义。
+    # scored.sort(key=lambda x: x[0], reverse=True)
+    #
+    # ## 原来的———— # 无条件取前 3，不管相似度多低
+    # # hits = scored[:top_k]
+    # # 【硬化点 5｜使用标定常量】
+    # hits = [(s, c) for s, c in scored[:top_k] if s >= SCORE_THRESHOLD]  # 低相似的丢弃
 
-    ## 原来的———— # 无条件取前 3，不管相似度多低
-    # hits = scored[:top_k]
-    # 【硬化点 5｜使用标定常量】
-    hits = [(s, c) for s, c in scored[:top_k] if s >= SCORE_THRESHOLD]  # 低相似的丢弃
+    # ③ 全库两路分数，按 chunk_id 对齐（都不在这里排序/截断）
+    cos_by_id = {
+        chunk["id"]: _cosine(qvec, vec_by_id[chunk["id"]])
+        for chunk in chunks
+    }
+    bm25_by_id = (
+        bm25_score(question, index["bm25"])
+        if index.get("bm25") else {c["id"]: 0.0 for c in chunks}
+    )
+
+    # ④ 把 BM25 缩放到余弦量纲，余弦原值不动，保证 0.60 阈值本轮大体可比
+    bm25_max = max(bm25_by_id.values()) or 1.0
+    cos_max = max(cos_by_id.values()) or 1.0
+    BM25_WEIGHT = 1.0 - COSINE_WEIGHT
+    final = {
+        cid: COSINE_WEIGHT * cos_by_id[cid] + BM25_WEIGHT * (bm25_by_id[cid] / bm25_max) * cos_max
+        for cid in cos_by_id
+    }
+
+    # ⑤ 统一排序、统一截 top_k（原来 427/432 的结构不变，只换分数源）
+    scored = [(final[chunk["id"]], chunk) for chunk in chunks]
+    scored.sort(key=lambda x: x[0], reverse=True)
+    hits = [(s, c) for s, c in scored[:top_k] if s >= SCORE_THRESHOLD]
     print(f"      [RAG检索] top-{top_k} 命中：" +
           ", ".join(f"{c['source']}#{c['section']}({s:.3f})" for s, c in hits))
     if not hits:
