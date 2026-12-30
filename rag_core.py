@@ -294,6 +294,41 @@ def load_bm25_okapi(chunks, k1=1.5, b=0.75, epsilon=0.25):
     order = [c["id"] for c in chunks]
     return BM25Okapi(corpus, k1=k1, b=b, epsilon=epsilon), order
 
+def bm25_score(question, bm25_index):
+    """按已落盘的 bm25 统计现算每块词法分数，与 BM25Okapi.get_scores 同口径。
+
+    返回 {chunk_id: score}（全库，不排序、不截断）；词表外词 idf=0 自动忽略。
+    """
+
+    # Step 1｜查询分词，口径必须与建索引一致
+    q_tokens = _tokenize(question)
+
+    # Step 2｜从 bm25_index 取超参和统计，不重新推 IDF
+    k1, b = bm25_index["k1"], bm25_index["b"]  # 1.5 / 0.75
+    avgdl = bm25_index["avgdl"] or 1.0  # 70.6，防除零
+    idf = bm25_index["idf"]  # 2362 词项，ATIRE 口径 + epsilon 兜底
+
+    # Step 3｜预筛查询词表内 token，并记录门控信号
+    terms = [(t, idf[t]) for t in q_tokens if t in idf]  # 不去重，对齐库版
+
+    # Step 4｜逐块代入公式累加（长度归一化项每块只算一次）
+    #
+    # 公式即 Σ IDF(t) × f(t,D)·(k1+1) / [f(t,D) + k1·(1−b+b·|D|/avgdl)]。
+    # 返回值建议是全库 55 项的 {chunk_id: 分数}，
+    # 不要在里面排序或截断——排序、top_k、融合都交给 rag_search，
+    # 这样同一份分数还能拿去跑诊断和前后对照。用 cid 显式绑定，延续项目里 vectors 的 id 绑定风格，不用 zip 猜顺序。
+    scores = {}
+    for cid, freqs in bm25_index["tf"].items():
+        dl = bm25_index["doc_len"][cid]
+        norm = k1 * (1 - b + b * dl / avgdl)
+        s = 0.0
+        for t, w in terms:
+            f = freqs.get(t, 0)
+            if f:
+                s += w * (f * (k1 + 1)) / (f + norm)
+        scores[cid] = s
+    return scores
+
 
 def build_index(force=False):
     chunks = load_and_split()
